@@ -57,6 +57,7 @@ struct MockSpec {
     status: StatusCode,
     content_type: &'static str,
     retry_after: Option<&'static str>,
+    content_length: Option<usize>,
     reply: Reply,
     barrier: Option<Arc<Barrier>>,
     before_headers: Option<Arc<Semaphore>>,
@@ -74,6 +75,7 @@ impl MockSpec {
             status: StatusCode::OK,
             content_type: "application/json",
             retry_after: None,
+            content_length: None,
             reply: Reply::Full(Bytes::from(
                 json!({
                     "id": mode,
@@ -197,6 +199,9 @@ async fn mock_request(State(state): State<MockState>, request: Request<Body>) ->
                 .header("x-engine-response", "untouched");
             if let Some(retry_after) = state.spec.retry_after {
                 response = response.header("retry-after", retry_after);
+            }
+            if let Some(content_length) = state.spec.content_length {
+                response = response.header("content-length", content_length);
             }
             response.body(body).unwrap()
         }
@@ -765,7 +770,7 @@ impl<T> Drop for AbortOnDrop<T> {
 async fn prefill_completion_preserves_partial_sse_and_utf8_decode_prefixes_byte_for_byte() {
     const WIRE: &[u8] = b"data: {\"id\":\"decode\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\xe4\xbd\xa0\xe5\xa5\xbd\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     let utf8_split = WIRE.iter().position(|byte| *byte == 0xe4).unwrap() + 1;
-    for split in [2, utf8_split] {
+    for split in [2, utf8_split, WIRE.len() - 3] {
         let prefill = MockSpec::new("prefill").sse(PREFILL_SSE).held();
         let prefill_gate = prefill.before_headers.as_ref().unwrap().clone();
         let (decode, sender) = MockSpec::new("decode").streaming();
@@ -843,6 +848,186 @@ async fn decode_body_connection_failure_after_200_cancels_pending_prefill() {
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     pair.shutdown().await;
     pair.assert_abort_matches(&pair.prefill);
+}
+
+#[tokio::test]
+async fn decode_premature_eof_after_prefill_is_an_error_and_aborts_decode() {
+    let (decode, sender) = MockSpec::new("decode").streaming();
+    let pair = Pair::new(MockSpec::new("prefill").sse(PREFILL_SSE), decode).await;
+    let mut body = chat();
+    body["stream"] = json!(true);
+    // No decode bytes are available until the adapter has completed prefill.
+    let response = pair.response(&body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    sender.send(Bytes::from_static(DECODE_FIRST_SSE)).unwrap();
+    assert_eq!(
+        bounded(stream.next()).await.unwrap().unwrap(),
+        DECODE_FIRST_SSE
+    );
+    drop(sender);
+    let result = bounded(stream.next()).await;
+    assert!(
+        matches!(result, Some(Err(_))),
+        "premature EOF was accepted as success: {result:?}"
+    );
+    assert!(bounded(stream.next()).await.is_none());
+    pair.shutdown().await;
+    assert!(pair.prefill.aborts().is_empty());
+    pair.assert_abort_matches(&pair.decode);
+}
+
+#[tokio::test]
+async fn decode_invalid_sse_after_prefill_aborts_without_waiting_for_eof() {
+    for invalid in [
+        "data: not-json\n\n",
+        "event: error\ndata: {\"message\":\"decode failed\"}\n\n",
+        "data: [DONE]\n\n",
+        "data: {\"error\":{\"message\":\"decode failed\"}}\n\n",
+        "data: {\"choices\":[{\"finish_reason\":\"abort\"}]}\n\n",
+        "data: [DONE]\n\ndata: {\"choices\":[]}\n\n",
+    ] {
+        let (decode, sender) = MockSpec::new("decode").streaming();
+        let pair = Pair::with_timeout(
+            MockSpec::new("prefill").sse(PREFILL_SSE),
+            decode,
+            Duration::from_secs(30),
+        )
+        .await;
+        let mut body = chat();
+        body["stream"] = json!(true);
+        let response = pair.response(&body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        sender.send(Bytes::from_static(invalid.as_bytes())).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("protocol error must not wait for the engine's EOF/read timeout");
+        assert!(
+            matches!(result, Some(Err(_))),
+            "accepted {invalid}: {result:?}"
+        );
+        assert!(bounded(stream.next()).await.is_none());
+        bounded(sender.closed()).await;
+        pair.shutdown().await;
+        assert!(pair.prefill.aborts().is_empty());
+        pair.assert_abort_matches(&pair.decode);
+    }
+}
+
+#[tokio::test]
+async fn decode_incomplete_terminal_sequence_after_prefill_aborts() {
+    for wire in [
+        "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial",
+    ] {
+        let (decode, sender) = MockSpec::new("decode").streaming();
+        let pair = Pair::new(MockSpec::new("prefill").sse(PREFILL_SSE), decode).await;
+        let mut body = chat();
+        body["stream"] = json!(true);
+        let response = pair.response(&body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        sender.send(Bytes::from_static(wire.as_bytes())).unwrap();
+        drop(sender);
+        assert!(
+            bounded(to_bytes(response.into_body(), usize::MAX))
+                .await
+                .is_err(),
+            "accepted {wire}"
+        );
+        pair.shutdown().await;
+        assert!(pair.prefill.aborts().is_empty());
+        pair.assert_abort_matches(&pair.decode);
+    }
+}
+
+#[tokio::test]
+async fn decode_json_after_prefill_is_validated_before_completing_abort_guard() {
+    for (wire, valid) in [
+        ("{\"choices\":[{\"finish_reason\":\"stop\"}]}", true),
+        ("{\"choices\":[{\"finish_reason\":\"abort\"}]}", false),
+        ("{\"error\":{\"message\":\"failed\"}}", false),
+        ("{\"choices\":[]}", false),
+        ("{", false),
+    ] {
+        let (mut decode, sender) = MockSpec::new("decode").streaming();
+        decode.content_type = "application/json";
+        let pair = Pair::new(MockSpec::new("prefill"), decode).await;
+        let response = pair.response(&chat()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        sender.send(Bytes::from_static(wire.as_bytes())).unwrap();
+        drop(sender);
+        let result = bounded(to_bytes(response.into_body(), usize::MAX)).await;
+        assert_eq!(result.is_ok(), valid, "{wire}");
+        pair.shutdown().await;
+        assert!(pair.prefill.aborts().is_empty());
+        if valid {
+            assert_eq!(result.unwrap(), wire);
+            assert!(pair.decode.aborts().is_empty());
+        } else {
+            pair.assert_abort_matches(&pair.decode);
+        }
+    }
+}
+
+#[tokio::test]
+async fn client_tcp_detects_truncated_sse_despite_upstream_content_length() {
+    let (mut decode, sender) = MockSpec::new("decode").streaming();
+    decode.content_length = Some(DECODE_FIRST_SSE.len());
+    let pair = Pair::new(MockSpec::new("prefill").sse(PREFILL_SSE), decode).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = pair.app(CancellationToken::new());
+    let _server = AbortOnDrop(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap()
+    }));
+    let mut body = chat();
+    body["stream"] = json!(true);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = bounded(
+        client
+            .post(format!("http://{address}/v1/chat/completions"))
+            .header(PREFILLER_HOST_PORT, pair.prefill.authority())
+            .json(&body)
+            .send(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("content-length"));
+    sender.send(Bytes::from_static(DECODE_FIRST_SSE)).unwrap();
+    drop(sender);
+    assert!(
+        bounded(response.bytes()).await.is_err(),
+        "client accepted a truncated completion"
+    );
+    pair.shutdown().await;
+    assert!(pair.prefill.aborts().is_empty());
+    pair.assert_abort_matches(&pair.decode);
+}
+
+#[tokio::test]
+async fn complete_decode_after_prefill_preserves_wire_and_does_not_abort() {
+    let (decode, sender) = MockSpec::new("decode").streaming();
+    let pair = Pair::new(MockSpec::new("prefill").sse(PREFILL_SSE), decode).await;
+    let mut body = chat();
+    body["stream"] = json!(true);
+    let response = pair.response(&body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let mut received = Vec::new();
+    for chunk in DECODE_SSE.as_bytes().chunks(3) {
+        sender.send(Bytes::copy_from_slice(chunk)).unwrap();
+        received.extend_from_slice(&bounded(stream.next()).await.unwrap().unwrap());
+    }
+    drop(sender);
+    assert!(bounded(stream.next()).await.is_none());
+    assert_eq!(received, DECODE_SSE.as_bytes());
+    pair.shutdown().await;
+    assert!(pair.prefill.aborts().is_empty());
+    assert!(pair.decode.aborts().is_empty());
 }
 
 #[tokio::test]

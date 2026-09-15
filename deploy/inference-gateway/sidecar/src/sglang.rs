@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -8,8 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, Response, StatusCode, header};
-use eventsource_stream::{EventStreamError, Eventsource};
-use futures::{Stream, StreamExt, stream};
+use eventsource_stream::{EventStream, EventStreamError, Eventsource};
+use futures::channel::mpsc;
+use futures::{FutureExt, Stream, StreamExt, stream};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -177,23 +179,28 @@ impl SglangPdAdapter {
         let status = decode_response.status();
         let mut headers = decode_response.headers().clone();
         strip_proxy_headers(&mut headers);
+        // The downstream transport must observe validation failure at EOF,
+        // even when the upstream advertised an exact body length.
+        headers.remove(header::CONTENT_LENGTH);
         let mut decode_bytes: DecodeBytes = Box::pin(decode_response.bytes_stream());
         let mut prefix = Vec::new();
+        let mut validation = CompletionValidator::new(streaming);
         if !prefill_done {
             // Decode can fail after its 200 headers, while prefill is still
             // transferring KV. Observe both bodies until prefill completes.
             tokio::select! {
                 result = &mut prefill => result?,
-                result = prefetch_decode(&mut decode_bytes, &mut prefix, streaming) => {
+                result = prefetch_decode(&mut decode_bytes, &mut prefix, &mut validation) => {
                     result?;
                     guard.complete();
                     prefill.await?;
                 }
             }
         }
-        let prefix = stream::iter((!prefix.is_empty()).then(|| Ok(Bytes::from(prefix))));
         let body = Body::from_stream(DecodeStream {
-            inner: Some(Box::pin(prefix.chain(decode_bytes))),
+            inner: Some(decode_bytes),
+            prefix: (!prefix.is_empty()).then(|| Bytes::from(prefix)),
+            validation,
             guard: Some(guard),
             cancelled: Box::pin(cancellation.cancelled_owned()),
         });
@@ -348,76 +355,172 @@ async fn validate_prefill(bytes: Bytes, streaming: bool) -> Result<(), SidecarEr
 async fn prefetch_decode(
     source: &mut DecodeBytes,
     prefix: &mut Vec<u8>,
-    streaming: bool,
+    validation: &mut CompletionValidator,
 ) -> Result<(), SidecarError> {
-    // The parser borrows the source. On prefill completion it is dropped, but
-    // all bytes it consumed (including partial events/UTF-8) remain in prefix.
-    let mut recorded = source.map(|chunk| {
+    // Parser state survives cancellation of this read-ahead future when
+    // prefill completes, including partial SSE events and UTF-8 sequences.
+    while let Some(chunk) = source.next().await {
         let chunk = chunk.map_err(|error| upstream_error(error, "decode"))?;
         if chunk.len() > MAX_BODY_BYTES.saturating_sub(prefix.len()) {
             return Err(protocol_error(
                 "Decode prefix exceeded 32 MiB before prefill completed",
             ));
         }
+        validation.push(&chunk)?;
         prefix.extend_from_slice(&chunk);
-        Ok(chunk)
-    });
-    if streaming {
-        validate_event_stream(recorded, "decode").await
-    } else {
-        while let Some(chunk) = recorded.next().await {
-            chunk?;
-        }
-        if !validate_completion_json(prefix, "decode")? {
-            return Err(protocol_error("Decode response has no completed choice"));
-        }
-        Ok(())
     }
+    validation.finish()
 }
 
-async fn validate_event_stream<S>(source: S, role: &str) -> Result<(), SidecarError>
+async fn validate_event_stream<S>(mut source: S, role: &'static str) -> Result<(), SidecarError>
 where
     S: Stream<Item = Result<Bytes, SidecarError>> + Unpin,
 {
-    // eventsource-stream 0.2.3 slices a leading BOM at byte 1 and panics.
-    // SGLang emits no BOM; reject it before the parser sees its third byte,
-    // including when the UTF-8 sequence is split across HTTP chunks.
-    let mut first_bytes: Vec<u8> = Vec::new();
-    let checked = source.map(|chunk| {
-        let chunk = chunk?;
-        first_bytes.extend(chunk.iter().take(3 - first_bytes.len()));
-        if first_bytes == [0xef, 0xbb, 0xbf] {
+    let mut validation = SseValidator::new(role);
+    while let Some(chunk) = source.next().await {
+        validation.push(&chunk?)?;
+    }
+    validation.finish()
+}
+
+enum CompletionValidator {
+    Json(Vec<u8>),
+    Sse(Box<SseValidator>),
+}
+
+impl CompletionValidator {
+    fn new(streaming: bool) -> Self {
+        if streaming {
+            Self::Sse(Box::new(SseValidator::new("decode")))
+        } else {
+            Self::Json(Vec::new())
+        }
+    }
+
+    fn push(&mut self, chunk: &Bytes) -> Result<(), SidecarError> {
+        match self {
+            Self::Sse(validation) => validation.push(chunk),
+            Self::Json(bytes) => {
+                if chunk.len() > MAX_BODY_BYTES.saturating_sub(bytes.len()) {
+                    return Err(protocol_error("Decode JSON response exceeded 32 MiB"));
+                }
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), SidecarError> {
+        match self {
+            Self::Sse(validation) => validation.finish(),
+            Self::Json(bytes) if validate_completion_json(bytes, "decode")? => Ok(()),
+            Self::Json(_) => Err(protocol_error("Decode response has no completed choice")),
+        }
+    }
+}
+
+/// Incrementally validate SSE without collecting the entire response or
+/// re-encoding its bytes.
+/// The single-slot channel feeds the existing parser synchronously; no task or
+/// background read-ahead is involved, and each chunk is drained before the next.
+struct SseValidator {
+    sender: Option<mpsc::Sender<Result<Bytes, Infallible>>>,
+    events: EventStream<mpsc::Receiver<Result<Bytes, Infallible>>>,
+    role: &'static str,
+    first_bytes: Vec<u8>,
+    bytes_since_event: usize,
+    done: bool,
+    finished: bool,
+}
+
+impl SseValidator {
+    fn new(role: &'static str) -> Self {
+        let (sender, receiver) = mpsc::channel(1);
+        Self {
+            sender: Some(sender),
+            events: receiver.eventsource(),
+            role,
+            first_bytes: Vec::new(),
+            bytes_since_event: 0,
+            done: false,
+            finished: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &Bytes) -> Result<(), SidecarError> {
+        // eventsource-stream 0.2.3 slices a leading BOM at byte 1 and panics.
+        self.first_bytes
+            .extend(chunk.iter().take(3 - self.first_bytes.len()));
+        if self.first_bytes == [0xef, 0xbb, 0xbf] {
             return Err(protocol_error(
                 "SGLang event streams must not start with a UTF-8 BOM",
             ));
         }
-        Ok(chunk)
-    });
-    let mut events = checked.eventsource();
-    let mut done = false;
-    let mut finished = false;
-    while let Some(event) = events.next().await {
-        let event = event.map_err(|error| match error {
-            EventStreamError::Transport(error) => error,
-            _ => protocol_error(&format!("Invalid {role} event stream")),
-        })?;
-        if done {
+        if chunk.len() > MAX_BODY_BYTES.saturating_sub(self.bytes_since_event) {
+            return Err(protocol_error(
+                "SGLang SSE parser exceeded its 32 MiB read budget",
+            ));
+        }
+        self.bytes_since_event += chunk.len();
+        self.sender
+            .as_mut()
+            .ok_or_else(|| protocol_error("SSE data received after EOF"))?
+            .try_send(Ok(chunk.clone()))
+            .map_err(|_| protocol_error("SSE parser input is not ready"))?;
+        if self.drain()? {
+            // Conservatively retain the whole current chunk in the budget:
+            // it may contain the start of the next, still incomplete event.
+            self.bytes_since_event = chunk.len();
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Result<bool, SidecarError> {
+        let mut progressed = false;
+        while let Some(Some(event)) = self.events.next().now_or_never() {
+            let event = event.map_err(|error| match error {
+                EventStreamError::Transport(never) => match never {},
+                _ => protocol_error(&format!("Invalid {} event stream", self.role)),
+            })?;
+            if self.done {
+                return Err(protocol_error(&format!(
+                    "The {} engine sent data after [DONE]",
+                    self.role
+                )));
+            }
+            if event.event == "error" {
+                return Err(protocol_error(&format!(
+                    "The {} engine reported an error event",
+                    self.role
+                )));
+            }
+            if event.data == "[DONE]" {
+                if !self.finished {
+                    return Err(protocol_error(&format!(
+                        "The {} engine sent [DONE] without a completed choice",
+                        self.role
+                    )));
+                }
+                self.done = true;
+            } else {
+                self.finished |= validate_completion_json(event.data.as_bytes(), self.role)?;
+            }
+            progressed = true;
+        }
+        Ok(progressed)
+    }
+
+    fn finish(&mut self) -> Result<(), SidecarError> {
+        self.sender.take();
+        self.drain()?;
+        if !self.done || !self.finished {
             return Err(protocol_error(&format!(
-                "The {role} engine sent data after [DONE]"
+                "The {} event stream ended without a completed choice and [DONE]",
+                self.role
             )));
         }
-        if event.data == "[DONE]" {
-            done = true;
-        } else {
-            finished |= validate_completion_json(event.data.as_bytes(), role)?;
-        }
+        Ok(())
     }
-    if !done || !finished {
-        return Err(protocol_error(&format!(
-            "The {role} event stream ended without a completed choice and [DONE]"
-        )));
-    }
-    Ok(())
 }
 
 fn validate_completion_json(bytes: &[u8], role: &str) -> Result<bool, SidecarError> {
@@ -529,37 +632,49 @@ type DecodeBytes = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Se
 struct DecodeStream {
     // Drop the connection before scheduling the best-effort abort.
     inner: Option<DecodeBytes>,
+    prefix: Option<Bytes>,
+    validation: CompletionValidator,
     guard: Option<AbortOnDrop>,
     cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
 impl Stream for DecodeStream {
-    type Item = Result<Bytes, reqwest::Error>;
+    type Item = Result<Bytes, SidecarError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if std::future::Future::poll(self.cancelled.as_mut(), cx).is_ready() {
             self.inner.take();
+            self.prefix.take();
             self.guard.take();
             return Poll::Ready(None);
+        }
+        if let Some(prefix) = self.prefix.take() {
+            return Poll::Ready(Some(Ok(prefix)));
         }
         let Some(inner) = self.inner.as_mut() else {
             return Poll::Ready(None);
         };
-        match inner.as_mut().poll_next(cx) {
-            Poll::Ready(None) => {
-                if let Some(mut guard) = self.guard.take() {
-                    guard.complete();
+        let error = match inner.as_mut().poll_next(cx) {
+            Poll::Ready(None) => match self.validation.finish() {
+                Ok(()) => {
+                    if let Some(mut guard) = self.guard.take() {
+                        guard.complete();
+                    }
+                    self.inner.take();
+                    return Poll::Ready(None);
                 }
-                self.inner.take();
-                Poll::Ready(None)
-            }
-            Poll::Ready(Some(Err(error))) => {
-                self.inner.take();
-                self.guard.take();
-                Poll::Ready(Some(Err(error)))
-            }
-            result => result,
-        }
+                Err(error) => error,
+            },
+            Poll::Ready(Some(Ok(chunk))) => match self.validation.push(&chunk) {
+                Ok(()) => return Poll::Ready(Some(Ok(chunk))),
+                Err(error) => error,
+            },
+            Poll::Ready(Some(Err(error))) => upstream_error(error, "decode"),
+            Poll::Pending => return Poll::Pending,
+        };
+        self.inner.take();
+        self.guard.take();
+        Poll::Ready(Some(Err(error)))
     }
 }
 
@@ -655,5 +770,77 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn sse_validation_handles_every_byte_split_and_usage_trailer() {
+        const WIRE: &[u8] = b": comment\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"\xe4\xbd\xa0\xe5\xa5\xbd\"},\ndata: \"finish_reason\":\"tool_calls\"}]}\r\n\r\ndata: {\"choices\":[],\"usage\":{\"total_tokens\":3}}\n\ndata: [DONE]\n\n";
+        for split in 0..=WIRE.len() {
+            let mut validation = SseValidator::new("decode");
+            validation
+                .push(&Bytes::copy_from_slice(&WIRE[..split]))
+                .unwrap();
+            validation
+                .push(&Bytes::copy_from_slice(&WIRE[split..]))
+                .unwrap();
+            validation.finish().unwrap();
+        }
+        let mut validation = SseValidator::new("decode");
+        for byte in WIRE {
+            validation.push(&Bytes::copy_from_slice(&[*byte])).unwrap();
+        }
+        validation.finish().unwrap();
+    }
+
+    #[test]
+    fn sse_validation_rejects_invalid_utf8_and_terminal_sequences() {
+        for wire in [
+            b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n\xff"
+                .as_slice(),
+            b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n\xe4",
+            b"event: error\ndata: {\"message\":\"failed\"}\n\n",
+            b"data: [DONE]\n\n",
+            b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]",
+            b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\ndata: {}\n\n",
+        ] {
+            for split in 0..=wire.len() {
+                let mut validation = SseValidator::new("decode");
+                let result = validation
+                    .push(&Bytes::copy_from_slice(&wire[..split]))
+                    .and_then(|()| validation.push(&Bytes::copy_from_slice(&wire[split..])))
+                    .and_then(|()| validation.finish());
+                assert!(result.is_err(), "accepted {wire:?}, split {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_validation_bounds_incomplete_sse_and_json_buffering() {
+        let chunk = Bytes::from(vec![b'x'; MAX_BODY_BYTES]);
+        for streaming in [false, true] {
+            let mut validation = CompletionValidator::new(streaming);
+            validation.push(&chunk).unwrap();
+            assert!(validation.push(&Bytes::from_static(b"x")).is_err());
+        }
+    }
+
+    #[test]
+    fn complete_sse_stream_can_exceed_the_total_buffer_budget() {
+        let event = Bytes::from(format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"content":"x".repeat(64 * 1024)},"finish_reason":null}]})
+        ));
+        let mut validation = SseValidator::new("decode");
+        let count = MAX_BODY_BYTES / event.len() + 2;
+        assert!(count * event.len() > MAX_BODY_BYTES);
+        for _ in 0..count {
+            validation.push(&event).unwrap();
+        }
+        validation
+            .push(&Bytes::from_static(
+                b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ))
+            .unwrap();
+        validation.finish().unwrap();
     }
 }

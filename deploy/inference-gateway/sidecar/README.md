@@ -65,6 +65,11 @@ An error event or an `abort` finish reason is a failure even with HTTP `200`.
 While prefill is pending, the adapter also reads and checks decode's response
 body so decode errors can cancel prefill promptly. It retains the exact bytes
 read ahead and forwards them before the remaining decode stream.
+The same incremental validator remains active after prefill completes, without
+re-parsing or re-encoding the buffered prefix. A decode stream succeeds only
+after a completed choice, `[DONE]`, and clean EOF. JSON decode responses also
+require a valid completed choice. Truncated streams and malformed or error
+events leave the decode abort guard armed.
 The sidecar emits no synthetic SSE preamble. Prefill failure, decode failure,
 client cancellation, and response-stream teardown cancel the paired work.
 The workers transfer KV bytes directly; the sidecar never proxies KV payloads.
@@ -73,11 +78,17 @@ The original request and the complete prefill response are each limited to
 32 MiB; each server-information response is limited to 1 MiB. The decode
 prefix read before prefill completes is also limited to 32 MiB. Exceeding that
 limit cancels both legs; after prefill completion, decode streaming has no
-total-response-size limit. The configured
+total-response-size limit. Incremental SSE validation limits reads between
+parsed events to a conservative 32 MiB budget (including the chunk containing
+the last event); non-streaming decode JSON is limited to 32 MiB. The configured
 connection and idle-read timeouts also apply to adapter upstream requests.
 Inference HTTP errors retain their status and `Retry-After` header in an
 OpenAI-style error response. Discovery and protocol failures return `502`;
 upstream network timeouts return `504`.
+Once response headers have been sent, protocol errors terminate the downstream
+body with a transport error instead of changing its HTTP status. The upstream
+`Content-Length` is removed so clients cannot mistake a body-length match for
+successful protocol completion.
 
 Cancellation closes upstream connections and attempts explicit backend aborts
 with a five-second deadline. These aborts are best effort: an HTTP `200` from
